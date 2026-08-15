@@ -1,0 +1,52 @@
+name: Deployment Readiness Gate
+
+# Triggers on any PR targeting main — this is the "gate" every feature must pass
+# before it's eligible to ship. Mirrors the onboarding-gate model: runbook,
+# alerting, and rollback plan are non-negotiable; risk tier controls how much
+# additional scrutiny (manual approval) a change gets.
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  readiness-check:
+    name: Check Operational Readiness
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine risk tier from PR labels
+        id: risk
+        run: |
+          # Risk tier is set by applying a "risk:high" or "risk:low" label to the PR.
+          # No label = defaults to high risk (fail safe, not fail open).
+          LABELS="${{ toJson(github.event.pull_request.labels.*.name) }}"
+          echo "PR labels: $LABELS"
+          if echo "$LABELS" | grep -q "risk:low"; then
+            echo "tier=low" >> "$GITHUB_OUTPUT"
+          else
+            echo "tier=high" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run readiness checklist
+        id: checklist
+        run: bash scripts/check_readiness.sh
+        env:
+          RISK_TIER: ${{ steps.risk.outputs.tier }}
+
+      - name: Post readiness summary
+        if: always()
+        run: cat readiness-report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Require manual sign-off for high-risk changes
+        if: steps.risk.outputs.tier == 'high'
+        run: |
+          echo "::notice::High-risk change detected — routing to required reviewers via CODEOWNERS."
+          echo "This tier requires operations team review before merge (enforced via branch protection + CODEOWNERS, not this workflow)."
+
+      - name: Fail build if readiness checklist incomplete
+        if: steps.checklist.outputs.passed != 'true'
+        run: |
+          echo "::error::Deployment readiness gate failed. See summary for missing items."
+          exit 1
